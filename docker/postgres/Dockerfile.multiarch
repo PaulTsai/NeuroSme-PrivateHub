@@ -1,0 +1,46 @@
+# NeuroSme postgres image — 多架構自編譯版（取代 amd64 預編 .so）
+#
+# 為什麼：原 Dockerfile COPY 的 pg_cjk_parser.so 是「預編譯於 amd64」的機器碼 blob，
+# 在 GX10 / GB10（aarch64）載入會失敗（wrong ELF class）。改成 build 階段自己編譯：
+# 在哪個架構 build 就產哪個架構的 .so → x86_64（開發機）/ arm64（GX10）皆可，永久拔掉架構綁定。
+#
+# 用法（drop-in）：確認可行後把本檔更名蓋掉 docker/postgres/Dockerfile。
+#   arm64 build（GX10 本機或 buildx）：
+#     docker buildx build --platform linux/arm64 -t neurosme2-postgres:latest -f docker/postgres/Dockerfile.multiarch docker/postgres
+#   x86 build（開發機，行為與原本一致）：
+#     docker build -t neurosme2-postgres:latest -f docker/postgres/Dockerfile.multiarch docker/postgres
+
+# ── Stage 1：編譯 pg_cjk_parser（PGXS，跨架構）─────────────────────────
+FROM pgvector/pgvector:pg16 AS builder
+
+# PG16 dev headers + PGXS 編譯鏈（Debian bookworm；PGDG repo 已在 base image 內設好）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      postgresql-server-dev-16 \
+      icu-devtools libicu-dev \
+      clang llvm \
+      git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+# 上游：https://github.com/huangjimmy/pg_cjk_parser （PGXS，支援 PG11–18）
+# ⚠ 建議 pin 到特定 commit/tag 以求可重現（air-gap 出貨前固定版本）：
+#   git clone https://github.com/huangjimmy/pg_cjk_parser.git . && git checkout <commit>
+RUN git clone --depth 1 https://github.com/huangjimmy/pg_cjk_parser.git . \
+    && make USE_PGXS=1 clean \
+    && make USE_PGXS=1 \
+    && make USE_PGXS=1 install
+# 若因 LLVM 版本不合報 bitcode 錯，改用：make USE_PGXS=1 with_llvm=no（JIT bitcode 非必要）
+
+# ── Stage 2：最終 image（純 runtime，不含編譯鏈）───────────────────────
+FROM pgvector/pgvector:pg16
+
+# 從 builder 複製「當前架構」編好的 extension 產物（路徑同原 Dockerfile 目標）
+COPY --from=builder /usr/lib/postgresql/16/lib/pg_cjk_parser.so \
+     /usr/lib/postgresql/16/lib/
+COPY --from=builder /usr/share/postgresql/16/extension/pg_cjk_parser.control \
+     /usr/share/postgresql/16/extension/
+COPY --from=builder /usr/share/postgresql/16/extension/pg_cjk_parser--*.sql \
+     /usr/share/postgresql/16/extension/
+
+# 驗證（build 後可選）：CREATE EXTENSION pg_cjk_parser; 應成功且能載入 .so
